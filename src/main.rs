@@ -1,11 +1,14 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 use ndarray::{Array1, s};
+use ndarray::parallel::prelude::*;
 use rand::prelude::*;
 use rand_distr::{StandardNormal, Cauchy};
 use candle_core::{Device, Tensor, DType, Result};
 use candle_nn::{Linear, LayerNorm, Module, Optimizer, AdamW, ParamsAdamW, VarBuilder, VarMap};
+use crossbeam_channel::unbounded;
 
 const WIDTH: usize = 2000;
 const CHAOS_LAMBDA: f32 = 3.99;
@@ -20,16 +23,17 @@ const TAPE_COLS: usize = 64;
 
 const VAL_SYMS: [char; 8] = [' ', '·', '░', '▒', '▓', '█', '▪', '■'];
 
+#[derive(Clone, Copy)]
 enum CodecMode {
     Standard,
     Braille,
     Hex,
-    Control, // Interleaves MSE and Depth into the tape
+    Control,
 }
 
 struct AdaptiveUniverse {
     state: Array1<f32>,
-    bias: Array1<f32>, // Feedback from Observer
+    bias: Array1<f32>,
     rad_amp: f32,
     running: bool,
 }
@@ -48,43 +52,46 @@ impl AdaptiveUniverse {
 
     fn step(&mut self) {
         let n = self.state.len();
+        let s_view = self.state.view();
+        let b_view = self.bias.view();
+        
         let mut nb = Array1::zeros(n);
-        for i in 0..n {
+        nb.as_slice_mut().unwrap().par_iter_mut().enumerate().for_each(|(i, val)| {
             let left = if i == 0 { n - 1 } else { i - 1 };
             let right = if i == n - 1 { 0 } else { i + 1 };
-            nb[i] = 0.25 * (self.state[left] + self.state[right]) + 0.5 * self.state[i];
-        }
-
-        // Logistic chaos influenced by the Observer's Bias
-        // Higher bias = more local stability; Lower bias = more chaos
-        let mut frac = &self.state * (1.0 - &self.state);
-        for i in 0..n {
-            let local_lambda = CHAOS_LAMBDA * (1.0 - self.bias[i] * 0.1);
-            frac[i] *= local_lambda;
-        }
-
-        let mut tmp = nb + frac - 1.0 + (&self.bias * 0.05); // Inject bias
-        tmp.mapv_inplace(|x| 1.0 / (1.0 + (-x).exp()));
-        
-        let mut rng = thread_rng();
-        tmp.mapv_inplace(|x| {
-            let noise: f32 = rng.sample(StandardNormal);
-            (x + THERMAL_NOISE * noise).clamp(0.0, 1.0)
+            *val = 0.25 * (s_view[left] + s_view[right]) + 0.5 * s_view[i];
         });
-        self.state = tmp;
+
+        let mut next_state = Array1::zeros(n);
+        next_state.as_slice_mut().unwrap().par_iter_mut().enumerate().for_each(|(i, val)| {
+            let s = s_view[i];
+            let b = b_view[i];
+            let local_lambda = CHAOS_LAMBDA * (1.0 - b * 0.1);
+            let frac = s * (1.0 - s) * local_lambda;
+            
+            let mut tmp = nb[i] + frac - 1.0 + (b * 0.05);
+            tmp = 1.0 / (1.0 + (-tmp).exp());
+            
+            let mut rng = thread_rng();
+            let noise: f32 = rng.sample(StandardNormal);
+            *val = (tmp + THERMAL_NOISE * noise).clamp(0.0, 1.0);
+        });
+        
+        self.state = next_state;
     }
 
     fn radiate(&mut self) {
         let mut rng = thread_rng();
         if rng.gen_range(0..100) < 12 {
-            let n = self.state.len();
-            let cauchy = Cauchy::new(0.0, 1.0).unwrap();
-            for i in 0..n {
+            let rad_amp = self.rad_amp;
+            self.state.as_slice_mut().unwrap().par_iter_mut().for_each(|val| {
+                let mut rng = thread_rng();
                 if rng.gen::<f32>() > 0.95 {
+                    let cauchy = Cauchy::new(0.0, 1.0).unwrap();
                     let step: f32 = rng.sample(cauchy);
-                    self.state[i] = (self.state[i] + step * self.rad_amp).clamp(0.0, 1.0);
+                    *val = (*val + step * rad_amp).clamp(0.0, 1.0);
                 }
-            }
+            });
         }
     }
 }
@@ -151,13 +158,19 @@ impl SculptableObserver {
     }
 }
 
+struct RenderData {
+    mse: f32,
+    depth: usize,
+    state: Array1<f32>,
+    event: Option<String>,
+}
+
 struct MetabolicEngine {
     universe: Arc<Mutex<AdaptiveUniverse>>,
     observer: SculptableObserver,
     optimizer: AdamW,
     history: Vec<f32>,
     mse_window: VecDeque<f32>,
-    event_log: Vec<(usize, String)>,
     device: Device,
     codec: CodecMode,
 }
@@ -178,43 +191,9 @@ impl MetabolicEngine {
             optimizer,
             history: Vec::new(),
             mse_window: VecDeque::with_capacity(40),
-            event_log: Vec::new(),
             device,
             codec,
         })
-    }
-
-    fn pool(&self, row: &Array1<f32>) -> Array1<f32> {
-        let mut pooled = Array1::zeros(TAPE_COLS);
-        let chunk_size = WIDTH / TAPE_COLS;
-        for i in 0..TAPE_COLS {
-            let start = i * chunk_size;
-            let end = (i + 1) * chunk_size;
-            pooled[i] = row.slice(s![start..end]).mean().unwrap_or(0.0);
-        }
-        pooled
-    }
-
-    fn qencode(&self, arr: &Array1<f32>, syms: &[char]) -> String {
-        let mut sorted = arr.to_vec();
-        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let n = syms.len();
-        arr.iter().map(|&x| {
-            let mut idx = 0;
-            for k in 1..n {
-                let q_idx = ((sorted.len() - 1) as f32 * (k as f32 / n as f32)) as usize;
-                if x > sorted[q_idx] { idx = k; } else { break; }
-            }
-            syms[idx]
-        }).collect()
-    }
-
-    fn braille_encode(&self, arr: &Array1<f32>) -> String {
-        // Map 0.0-1.0 to Braille dot patterns (simplified mapping)
-        arr.iter().map(|&x| {
-            let code = 0x2800 + (x * 255.0) as u32;
-            std::char::from_u32(code).unwrap_or(' ')
-        }).collect()
     }
 
     fn loss(&self, pred: &Tensor, actual: &Tensor) -> Result<(Tensor, f32)> {
@@ -257,50 +236,90 @@ impl MetabolicEngine {
         Ok((None, old_depth, self.observer.blocks.len()))
     }
 
-    fn run(&mut self, iterations: usize) -> Result<()> {
-        let universe_clone = Arc::clone(&self.universe);
+    fn run(self, iterations: usize) -> Result<()> {
+        let (tx_render, rx_render) = unbounded::<RenderData>();
+        let (tx_bias, rx_bias) = unbounded::<Array1<f32>>();
+        
+        // Wrap Engine in Arc<Mutex> to share it between Trainer and Renderer
+        let engine = Arc::new(Mutex::new(self));
+        
+        // 1. UNIVERSE THREAD
+        let universe_clone = Arc::clone(&engine.lock().unwrap().universe);
         thread::spawn(move || {
             loop {
                 {
                     let mut uni = universe_clone.lock().unwrap();
                     if !uni.running { break; }
                     uni.step();
-                }
-            }
-        });
-
-        let universe_clone_rad = Arc::clone(&self.universe);
-        thread::spawn(move || {
-            loop {
-                {
-                    let mut uni = universe_clone_rad.lock().unwrap();
-                    if !uni.running { break; }
                     uni.radiate();
+                    
+                    if let Ok(new_bias) = rx_bias.try_recv() {
+                        uni.bias = new_bias;
+                    }
                 }
+                thread::sleep(Duration::from_millis(1));
             }
         });
 
-        for _i in 0..iterations {
-            let current_np = { self.universe.lock().unwrap().state.clone() };
-            let current_t = Tensor::from_slice(current_np.as_slice().unwrap(), (1, WIDTH), &self.device)?;
-            let pred = self.observer.forward(&current_t)?;
-            
-            // FEEDBACK: Update Universe bias with Observer's predictions
-            {
-                let pred_np = pred.flatten_all()?.to_vec1::<f32>()?;
-                let mut uni = self.universe.lock().unwrap();
-                uni.bias = Array1::from_vec(pred_np);
+        // 2. TRAINING THREAD
+        let engine_for_train = Arc::clone(&engine);
+        thread::spawn(move || {
+            for _ in 0..iterations {
+                let current_np = {
+                    let eng = engine_for_train.lock().unwrap();
+                    let uni = eng.universe.lock().unwrap();
+                    uni.state.clone()
+                };
+                
+                let (pred, mse, event, l_a) = {
+                    let mut eng = engine_for_train.lock().unwrap();
+                    let current_t = Tensor::from_slice(current_np.as_slice().unwrap(), (1, WIDTH), &eng.device).unwrap();
+                    let pred = eng.observer.forward(&current_t).unwrap();
+                    
+                    // Send bias update back to universe
+                    let pred_np = pred.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                    tx_bias.send(Array1::from_vec(pred_np)).unwrap();
+
+                    thread::sleep(Duration::from_millis(10));
+                    
+                    let next_np = {
+                        let uni = eng.universe.lock().unwrap();
+                        uni.state.clone()
+                    };
+                    let next_t = Tensor::from_slice(next_np.as_slice().unwrap(), (1, WIDTH), &eng.device).unwrap();
+                    
+                    let (loss, mse) = eng.loss(&pred, &next_t).unwrap();
+                    eng.optimizer.backward_step(&loss).unwrap();
+
+                    let (event, _, l_a) = eng.adapt(mse).unwrap();
+                    (pred, mse, event, l_a)
+                };
+                
+                tx_render.send(RenderData {
+                    mse,
+                    depth: l_a,
+                    state: current_np,
+                    event,
+                }).unwrap();
             }
+            
+            {
+                let eng = engine_for_train.lock().unwrap();
+                let mut uni = eng.universe.lock().unwrap();
+                uni.running = false;
+            }
+        });
 
-            let next_np = { self.universe.lock().unwrap().state.clone() };
-            let next_t = Tensor::from_slice(next_np.as_slice().unwrap(), (1, WIDTH), &self.device)?;
-            let (loss, mse) = self.loss(&pred, &next_t)?;
-            self.optimizer.backward_step(&loss)?;
-
-            let (event, _, l_a) = self.adapt(mse)?;
-            self.render(mse, l_a, &current_np, event);
+        // 3. RENDERING LOOP (Main Thread)
+        for _ in 0..iterations {
+            if let Ok(data) = rx_render.recv() {
+                let eng = engine.lock().unwrap();
+                eng.render(data.mse, data.depth, &data.state, data.event);
+            } else {
+                break;
+            }
         }
-        { self.universe.lock().unwrap().running = false; }
+
         Ok(())
     }
 
@@ -323,6 +342,38 @@ impl MetabolicEngine {
             }
         }
     }
+
+    fn pool(&self, row: &Array1<f32>) -> Array1<f32> {
+        let mut pooled = Array1::zeros(TAPE_COLS);
+        let chunk_size = WIDTH / TAPE_COLS;
+        for i in 0..TAPE_COLS {
+            let start = i * chunk_size;
+            let end = (i + 1) * chunk_size;
+            pooled[i] = row.slice(s![start..end]).mean().unwrap_or(0.0);
+        }
+        pooled
+    }
+
+    fn qencode(&self, arr: &Array1<f32>, syms: &[char]) -> String {
+        let mut sorted = arr.to_vec();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let n = syms.len();
+        arr.iter().map(|&x| {
+            let mut idx = 0;
+            for k in 1..n {
+                let q_idx = ((sorted.len() - 1) as f32 * (k as f32 / n as f32)) as usize;
+                if x > sorted[q_idx] { idx = k; } else { break; }
+            }
+            syms[idx]
+        }).collect()
+    }
+
+    fn braille_encode(&self, arr: &Array1<f32>) -> String {
+        arr.iter().map(|&x| {
+            let code = 0x2800 + (x * 255.0) as u32;
+            std::char::from_u32(code).unwrap_or(' ')
+        }).collect()
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -338,7 +389,7 @@ fn main() -> anyhow::Result<()> {
         CodecMode::Standard
     };
 
-    let mut engine = MetabolicEngine::new(mode).map_err(|e| anyhow::anyhow!(e))?;
+    let engine = MetabolicEngine::new(mode).map_err(|e| anyhow::anyhow!(e))?;
     engine.run(100).map_err(|e| anyhow::anyhow!(e))?;
     Ok(())
 }
