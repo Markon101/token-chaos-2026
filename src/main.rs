@@ -5,7 +5,6 @@ use std::time::Duration;
 use ndarray::{Array1, s};
 use rand::prelude::*;
 use rand_distr::{StandardNormal, Cauchy};
-use std::f32::consts::E;
 
 const WIDTH: usize = 2000;
 const NUM_TOKENS: usize = 20;
@@ -74,7 +73,7 @@ impl AdaptiveUniverse {
             nb[i] = 0.25 * (self.state[left] + self.state[right]) + 0.5 * self.state[i];
         }
 
-        let mut frac = &self.state * (1.0 - &self.state) * CHAOS_LAMBDA;
+        let frac = &self.state * (1.0 - &self.state) * CHAOS_LAMBDA;
         let mut tmp = nb + frac - 1.0;
         
         // In-place sigmoid
@@ -340,7 +339,7 @@ impl MetabolicEngine {
         println!(" {}  ", val_t);
 
         // Lane 2: spatial gradient (quantile) + entropy - Commented out in Python
-        println!("// [{:04d}][{}]∂ {}  H:{:.2f}b", i, phase, grd, h_tape);
+        println!("// [{:04}][{}]∂ {}  H:{:.2}b", i, phase, grd, h_tape);
         
         // Line 3: absolute field distribution - Commented out in Python
         println!("//          field  ·  {}", field_str);
@@ -351,7 +350,7 @@ impl MetabolicEngine {
 
         if (i + 1) % 20 == 0 {
             let avg_s: f32 = self.mse_window.iter().rev().take(20).sum::<f32>() / 20.0;
-            println!("//          ╌╌ epoch {:03d}  avg_S:{:.5f}  H:{:.2f}b  events:{}  depth:L{:02d} ╌╌", 
+            println!("//          ╌╌ epoch {:03}  avg_S:{:.5}  H:{:.2}b  events:{}  depth:L{:02} ╌╌", 
                      (i + 1) / 20, avg_s, h_tape, self.event_log.len(), l_a);
             println!("//");
         }
