@@ -1,52 +1,35 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
 use ndarray::{Array1, s};
 use rand::prelude::*;
 use rand_distr::{StandardNormal, Cauchy};
+use candle_core::{Device, Tensor, DType, Result};
+use candle_nn::{Linear, LayerNorm, Module, Optimizer, AdamW, ParamsAdamW, VarBuilder, VarMap};
 
 const WIDTH: usize = 2000;
-const NUM_TOKENS: usize = 20;
-const TOKEN_DIM: usize = WIDTH / NUM_TOKENS;
 const CHAOS_LAMBDA: f32 = 3.99;
 const GROWTH_THRESH: f32 = 0.021;
 const PRUNE_THRESH: f32 = 0.002;
 const ENTROPY_BETA: f32 = 0.01;
-const DIVERSITY_BETA: f32 = 0.05;
 const THERMAL_NOISE: f32 = 0.008;
 const BASE_PATIENCE: usize = 10;
 const MAX_LAYERS: usize = 60;
-const LEARNING_RATE: f32 = 0.00317;
-const TARGET_PRIME: &str = "EMERGENT_COMPLEXITY";
+const LEARNING_RATE: f64 = 0.00317;
 const TAPE_COLS: usize = 64;
 
 const VAL_SYMS: [char; 8] = [' ', '·', '░', '▒', '▓', '█', '▪', '■'];
-const GRAD_SYMS: [char; 8] = [' ', '˙', '·', '∘', 'o', 'O', '◎', '●'];
 
-const ABS_ARCHETYPES: [(f32, f32, &str); 8] = [
-    (0.00, 0.13, "VOID"),
-    (0.13, 0.26, "LATENT"),
-    (0.26, 0.40, "DRIFT"),
-    (0.40, 0.52, "NEXUS"),
-    (0.52, 0.65, "PULSE"),
-    (0.65, 0.78, "SIGNAL"),
-    (0.78, 0.90, "AXIOM"),
-    (0.90, 1.00, "SINGULARITY"),
-];
-
-const PHASE_MAP: [(f32, &str); 7] = [
-    (0.003, "MASTERY    "),
-    (0.008, "COHERENT   "),
-    (0.018, "CONVERGING "),
-    (0.035, "LEARNING   "),
-    (0.070, "TURBULENT  "),
-    (0.140, "CHAOTIC    "),
-    (1e9,   "PRIMORDIAL "),
-];
+enum CodecMode {
+    Standard,
+    Braille,
+    Hex,
+    Control, // Interleaves MSE and Depth into the tape
+}
 
 struct AdaptiveUniverse {
     state: Array1<f32>,
+    bias: Array1<f32>, // Feedback from Observer
     rad_amp: f32,
     running: bool,
 }
@@ -55,37 +38,39 @@ impl AdaptiveUniverse {
     fn new() -> Self {
         let mut rng = thread_rng();
         let state = Array1::from_shape_fn(WIDTH, |_| rng.gen::<f32>());
-        Self {
-            state,
-            rad_amp: 0.8,
-            running: true,
+        Self { 
+            state, 
+            bias: Array1::zeros(WIDTH),
+            rad_amp: 0.8, 
+            running: true 
         }
     }
 
     fn step(&mut self) {
         let n = self.state.len();
         let mut nb = Array1::zeros(n);
-        
-        // Circular convolution with [0.25, 0.5, 0.25]
         for i in 0..n {
             let left = if i == 0 { n - 1 } else { i - 1 };
             let right = if i == n - 1 { 0 } else { i + 1 };
             nb[i] = 0.25 * (self.state[left] + self.state[right]) + 0.5 * self.state[i];
         }
 
-        let frac = &self.state * (1.0 - &self.state) * CHAOS_LAMBDA;
-        let mut tmp = nb + frac - 1.0;
-        
-        // In-place sigmoid
+        // Logistic chaos influenced by the Observer's Bias
+        // Higher bias = more local stability; Lower bias = more chaos
+        let mut frac = &self.state * (1.0 - &self.state);
+        for i in 0..n {
+            let local_lambda = CHAOS_LAMBDA * (1.0 - self.bias[i] * 0.1);
+            frac[i] *= local_lambda;
+        }
+
+        let mut tmp = nb + frac - 1.0 + (&self.bias * 0.05); // Inject bias
         tmp.mapv_inplace(|x| 1.0 / (1.0 + (-x).exp()));
         
-        // Thermal noise
         let mut rng = thread_rng();
         tmp.mapv_inplace(|x| {
             let noise: f32 = rng.sample(StandardNormal);
             (x + THERMAL_NOISE * noise).clamp(0.0, 1.0)
         });
-
         self.state = tmp;
     }
 
@@ -104,23 +89,99 @@ impl AdaptiveUniverse {
     }
 }
 
+struct ResBlock {
+    linear: Linear,
+    norm: LayerNorm,
+}
+
+impl ResBlock {
+    fn new(vb: VarBuilder, dim: usize) -> Result<Self> {
+        let linear = candle_nn::linear(dim, dim, vb.pp("linear"))?;
+        let norm = candle_nn::layer_norm(dim, 1e-5, vb.pp("norm"))?;
+        Ok(Self { linear, norm })
+    }
+}
+
+impl Module for ResBlock {
+    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        let out = self.norm.forward(xs)?;
+        let out = self.linear.forward(&out)?;
+        let out = out.gelu()?;
+        xs + out
+    }
+}
+
+struct SculptableObserver {
+    varmap: VarMap,
+    attention: Linear,
+    attn_norm: LayerNorm,
+    blocks: Vec<ResBlock>,
+    device: Device,
+}
+
+impl SculptableObserver {
+    fn new(device: &Device) -> Result<Self> {
+        let varmap = VarMap::new();
+        let vb = VarBuilder::from_varmap(&varmap, DType::F32, device);
+        let attention = candle_nn::linear(WIDTH, WIDTH, vb.pp("attn"))?;
+        let attn_norm = candle_nn::layer_norm(WIDTH, 1e-5, vb.pp("attn_norm"))?;
+        let block_0 = ResBlock::new(vb.pp("block_0"), WIDTH)?;
+        Ok(Self { varmap, attention, attn_norm, blocks: vec![block_0], device: device.clone() })
+    }
+
+    fn grow(&mut self) -> Result<()> {
+        if self.blocks.len() < MAX_LAYERS {
+            let vb = VarBuilder::from_varmap(&self.varmap, DType::F32, &self.device);
+            let name = format!("block_{}", self.blocks.len());
+            self.blocks.push(ResBlock::new(vb.pp(name), WIDTH)?);
+        }
+        Ok(())
+    }
+
+    fn prune(&mut self) {
+        if self.blocks.len() > 1 { self.blocks.pop(); }
+    }
+
+    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        let out = self.attention.forward(xs)?;
+        let out = self.attn_norm.forward(&out)?;
+        let mut out = out;
+        for block in &self.blocks { out = block.forward(&out)?; }
+        candle_nn::ops::sigmoid(&out)
+    }
+}
+
 struct MetabolicEngine {
     universe: Arc<Mutex<AdaptiveUniverse>>,
+    observer: SculptableObserver,
+    optimizer: AdamW,
     history: Vec<f32>,
     mse_window: VecDeque<f32>,
     event_log: Vec<(usize, String)>,
-    depth: usize,
+    device: Device,
+    codec: CodecMode,
 }
 
 impl MetabolicEngine {
-    fn new() -> Self {
-        Self {
+    fn new(codec: CodecMode) -> Result<Self> {
+        let device = if candle_core::utils::cuda_is_available() {
+            Device::new_cuda(0).unwrap_or(Device::Cpu)
+        } else {
+            Device::Cpu
+        };
+        let observer = SculptableObserver::new(&device)?;
+        let params = ParamsAdamW { lr: LEARNING_RATE, ..Default::default() };
+        let optimizer = AdamW::new(observer.varmap.all_vars(), params)?;
+        Ok(Self {
             universe: Arc::new(Mutex::new(AdaptiveUniverse::new())),
+            observer,
+            optimizer,
             history: Vec::new(),
             mse_window: VecDeque::with_capacity(40),
             event_log: Vec::new(),
-            depth: 1,
-        }
+            device,
+            codec,
+        })
     }
 
     fn pool(&self, row: &Array1<f32>) -> Array1<f32> {
@@ -136,116 +197,67 @@ impl MetabolicEngine {
 
     fn qencode(&self, arr: &Array1<f32>, syms: &[char]) -> String {
         let mut sorted = arr.to_vec();
-        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let n = syms.len();
-        
         arr.iter().map(|&x| {
             let mut idx = 0;
             for k in 1..n {
-                let p = k as f32 / n as f32;
-                let q_idx = ((sorted.len() - 1) as f32 * p) as usize;
-                if x > sorted[q_idx] {
-                    idx = k;
-                } else {
-                    break;
-                }
+                let q_idx = ((sorted.len() - 1) as f32 * (k as f32 / n as f32)) as usize;
+                if x > sorted[q_idx] { idx = k; } else { break; }
             }
             syms[idx]
         }).collect()
     }
 
-    fn tape_entropy(&self, row: &Array1<f32>) -> f32 {
-        let mut counts = [0usize; 8];
-        for &x in row.iter() {
-            for (i, (lo, hi, _)) in ABS_ARCHETYPES.iter().enumerate() {
-                if x >= *lo && x < *hi {
-                    counts[i] += 1;
-                    break;
-                }
-                if i == 7 && x >= 0.9 { // Catch edge cases
-                     counts[i] += 1;
-                }
-            }
-        }
-        let total = row.len() as f32;
-        let mut entropy = 0.0;
-        for &c in counts.iter() {
-            if c > 0 {
-                let p = c as f32 / total;
-                entropy -= p * p.log2();
-            }
-        }
-        entropy
+    fn braille_encode(&self, arr: &Array1<f32>) -> String {
+        // Map 0.0-1.0 to Braille dot patterns (simplified mapping)
+        arr.iter().map(|&x| {
+            let code = 0x2800 + (x * 255.0) as u32;
+            std::char::from_u32(code).unwrap_or(' ')
+        }).collect()
     }
 
-    fn phase(&self, mse: f32) -> &str {
-        for (thresh, label) in PHASE_MAP.iter() {
-            if mse < *thresh {
-                return label;
-            }
-        }
-        "PRIMORDIAL "
+    fn loss(&self, pred: &Tensor, actual: &Tensor) -> Result<(Tensor, f32)> {
+        let diff = (pred - actual)?;
+        let mse = diff.sqr()?.mean_all()?;
+        let mse_val = mse.to_scalar::<f32>()?;
+        let p_log = (pred + 1e-8)?.log()?;
+        let one_minus_p = (Tensor::ones_like(pred)? - pred)?;
+        let one_minus_p_log = (one_minus_p.clone() + 1e-8)?.log()?;
+        let h = ((pred * p_log)? + (one_minus_p * one_minus_p_log)?)?.mean_all()?;
+        let loss = (mse + h.affine(ENTROPY_BETA as f64, 0.0)?)?;
+        Ok((loss, mse_val))
     }
 
-    fn field_summary(&self, row: &Array1<f32>) -> String {
-        let mut counts = [0usize; 8];
-        for &x in row.iter() {
-            for (i, (lo, hi, _)) in ABS_ARCHETYPES.iter().enumerate() {
-                if x >= *lo && (x < *hi || (i == 7 && x <= 1.0)) {
-                    counts[i] += 1;
-                    break;
-                }
-            }
-        }
-        let total = row.len() as f32;
-        let mut results = Vec::new();
-        let mut indices: Vec<usize> = (0..8).collect();
-        indices.sort_by_key(|&i| std::cmp::Reverse(counts[i]));
-        
-        for &i in indices.iter().take(4) {
-            if counts[i] > 0 {
-                results.push(format!("{}:{}%", ABS_ARCHETYPES[i].2, (100.0 * counts[i] as f32 / total).round()));
-            }
-        }
-        results.join("  ")
-    }
-
-    fn adapt(&mut self, mse: f32) -> (Option<String>, usize, usize) {
+    fn adapt(&mut self, mse: f32) -> Result<(Option<String>, usize, usize)> {
         self.history.push(mse);
         self.mse_window.push_back(mse);
-        if self.mse_window.len() > 40 {
-            self.mse_window.pop_front();
-        }
-
-        let patience = BASE_PATIENCE + self.depth * 2;
-        if self.history.len() < patience {
-            return (None, self.depth, self.depth);
-        }
-
+        if self.mse_window.len() > 40 { self.mse_window.pop_front(); }
+        let patience = BASE_PATIENCE + self.observer.blocks.len() * 2;
+        if self.history.len() < patience { return Ok((None, self.observer.blocks.len(), self.observer.blocks.len())); }
         let avg: f32 = self.history.iter().sum::<f32>() / self.history.len() as f32;
         self.history.clear();
-        let old_depth = self.depth;
-
+        let old_depth = self.observer.blocks.len();
         if avg > GROWTH_THRESH {
-            if self.depth < MAX_LAYERS {
-                self.depth += 1;
-                let mut uni = self.universe.lock().unwrap();
-                uni.rad_amp = (uni.rad_amp * 0.7).max(0.1);
-                return (Some("NEUROGENESIS".to_string()), old_depth, self.depth);
-            }
+            self.observer.grow()?;
+            let mut uni = self.universe.lock().unwrap();
+            uni.rad_amp = (uni.rad_amp * 0.7).max(0.1);
+            self.optimizer = AdamW::new(self.observer.varmap.all_vars(), ParamsAdamW { lr: LEARNING_RATE, ..Default::default() })?;
+            return Ok((Some("NEUROGENESIS".to_string()), old_depth, self.observer.blocks.len()));
         } else if avg < PRUNE_THRESH {
-            if self.depth > 1 {
-                self.depth -= 1;
+            let b_len = self.observer.blocks.len();
+            self.observer.prune();
+            if self.observer.blocks.len() < b_len {
                 let mut uni = self.universe.lock().unwrap();
                 uni.rad_amp = (uni.rad_amp * 1.3).min(0.98);
-                return (Some("PRUNING".to_string()), old_depth, self.depth);
+                self.optimizer = AdamW::new(self.observer.varmap.all_vars(), ParamsAdamW { lr: LEARNING_RATE, ..Default::default() })?;
+                return Ok((Some("PRUNING".to_string()), old_depth, self.observer.blocks.len()));
             }
         }
-
-        (None, self.depth, self.depth)
+        Ok((None, old_depth, self.observer.blocks.len()))
     }
 
-    fn run(&mut self, iterations: usize) {
+    fn run(&mut self, iterations: usize) -> Result<()> {
         let universe_clone = Arc::clone(&self.universe);
         thread::spawn(move || {
             loop {
@@ -254,7 +266,6 @@ impl MetabolicEngine {
                     if !uni.running { break; }
                     uni.step();
                 }
-                thread::sleep(Duration::from_millis(1));
             }
         });
 
@@ -266,98 +277,68 @@ impl MetabolicEngine {
                     if !uni.running { break; }
                     uni.radiate();
                 }
-                thread::sleep(Duration::from_millis(2));
             }
         });
 
-        let bar = "═".repeat(TAPE_COLS + 54);
-        println!("{}", bar);
-        println!("  SUBSTRATE · V8.3-PRIME (RUST)");
-        println!("  protocol  : {}", TARGET_PRIME);
-        println!("  field     : {} cells  ·  max depth: {}  ·  tape: {} cols", WIDTH, MAX_LAYERS, TAPE_COLS);
-        println!("  codec     : v=value(quantile)  ∂=gradient(quantile)  H=entropy(bits)");
-        println!("  val syms  : {}   (low → high density)", VAL_SYMS.iter().collect::<String>());
-        println!("  grad syms : {}  (calm → turbulent motion)", GRAD_SYMS.iter().collect::<String>());
-        println!("{}", bar);
-        println!();
-
-        for i in 0..iterations {
-            let current = {
-                let uni = self.universe.lock().unwrap();
-                uni.state.clone()
-            };
-
-            // Simplified simulation of "Observer" update time
-            thread::sleep(Duration::from_millis(8));
+        for _i in 0..iterations {
+            let current_np = { self.universe.lock().unwrap().state.clone() };
+            let current_t = Tensor::from_slice(current_np.as_slice().unwrap(), (1, WIDTH), &self.device)?;
+            let pred = self.observer.forward(&current_t)?;
             
-            let next = {
-                let uni = self.universe.lock().unwrap();
-                uni.state.clone()
-            };
-            
-            let mse: f32 = current.iter().zip(next.iter())
-                .map(|(a, b)| (a - b).powi(2))
-                .sum::<f32>() / WIDTH as f32;
-
-            let h_tape = self.tape_entropy(&current);
-            let (event, l_b, l_a) = self.adapt(mse);
-            if let Some(ref e) = event {
-                self.event_log.push((i, e.clone()));
+            // FEEDBACK: Update Universe bias with Observer's predictions
+            {
+                let pred_np = pred.flatten_all()?.to_vec1::<f32>()?;
+                let mut uni = self.universe.lock().unwrap();
+                uni.bias = Array1::from_vec(pred_np);
             }
 
-            self.render(i, mse, event, l_b, l_a, &current, h_tape);
-        }
+            let next_np = { self.universe.lock().unwrap().state.clone() };
+            let next_t = Tensor::from_slice(next_np.as_slice().unwrap(), (1, WIDTH), &self.device)?;
+            let (loss, mse) = self.loss(&pred, &next_t)?;
+            self.optimizer.backward_step(&loss)?;
 
-        {
-            let mut uni = self.universe.lock().unwrap();
-            uni.running = false;
+            let (event, _, l_a) = self.adapt(mse)?;
+            self.render(mse, l_a, &current_np, event);
         }
-
-        println!();
-        println!("{}", bar);
-        println!("  TAPE END");
-        let last_mse = self.mse_window.back().cloned().unwrap_or(0.0);
-        println!("  final phase : {}", self.phase(last_mse).trim());
-        println!("{}", bar);
+        { self.universe.lock().unwrap().running = false; }
+        Ok(())
     }
 
-    fn render(&self, i: usize, mse: f32, event: Option<String>, l_b: usize, l_a: usize, state: &Array1<f32>, h_tape: f32) {
+    fn render(&self, mse: f32, depth: usize, state: &Array1<f32>, event: Option<String>) {
         let pooled = self.pool(state);
-        let val_t = self.qencode(&pooled, &VAL_SYMS);
-        
-        let mut grad = Array1::zeros(TAPE_COLS);
-        for j in 0..TAPE_COLS {
-            let prev = if j == 0 { TAPE_COLS - 1 } else { j - 1 };
-            grad[j] = (pooled[j] - pooled[prev]).abs();
-        }
-        let grd = self.qencode(&grad, &GRAD_SYMS);
-        
-        let phase = self.phase(mse);
-        let field_str = self.field_summary(state);
-
-        // Lane 1: value density (quantile) - ALWAYS PRINTED in Python
-        println!(" {}  ", val_t);
-
-        // Lane 2: spatial gradient (quantile) + entropy - Commented out in Python
-        println!("// [{:04}][{}]∂ {}  H:{:.2}b", i, phase, grd, h_tape);
-        
-        // Line 3: absolute field distribution - Commented out in Python
-        println!("//          field  ·  {}", field_str);
-
-        if let Some(e) = event {
-            println!("//   ◄ {} ► L:{}→L:{}", e, l_b, l_a);
-        }
-
-        if (i + 1) % 20 == 0 {
-            let avg_s: f32 = self.mse_window.iter().rev().take(20).sum::<f32>() / 20.0;
-            println!("//          ╌╌ epoch {:03}  avg_S:{:.5}  H:{:.2}b  events:{}  depth:L{:02} ╌╌", 
-                     (i + 1) / 20, avg_s, h_tape, self.event_log.len(), l_a);
-            println!("//");
+        match self.codec {
+            CodecMode::Standard => {
+                println!("{}", self.qencode(&pooled, &VAL_SYMS));
+            },
+            CodecMode::Braille => {
+                println!("{}", self.braille_encode(&pooled));
+            },
+            CodecMode::Hex => {
+                let hex: String = pooled.iter().map(|&x| format!("{:02x}", (x * 255.0) as u8)).collect();
+                println!("{}", hex);
+            },
+            CodecMode::Control => {
+                let tag = if let Some(e) = event { format!("|{}|", e) } else { "".to_string() };
+                println!("{}[M:{:.4} L:{:02}]{}", self.qencode(&pooled, &VAL_SYMS), mse, depth, tag);
+            }
         }
     }
 }
 
-fn main() {
-    let mut engine = MetabolicEngine::new();
-    engine.run(100);
+fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let mode = if args.len() > 1 {
+        match args[1].as_str() {
+            "braille" => CodecMode::Braille,
+            "hex"     => CodecMode::Hex,
+            "control" => CodecMode::Control,
+            _         => CodecMode::Standard,
+        }
+    } else {
+        CodecMode::Standard
+    };
+
+    let mut engine = MetabolicEngine::new(mode).map_err(|e| anyhow::anyhow!(e))?;
+    engine.run(100).map_err(|e| anyhow::anyhow!(e))?;
+    Ok(())
 }
